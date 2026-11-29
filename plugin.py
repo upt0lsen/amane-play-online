@@ -2366,7 +2366,6 @@ def _ffmpeg_command(
 
 
 def _session_key(
-    url: str,
     codecs: MediaCodecs | None,
     settings: PluginSettings,
     encoder: str,
@@ -2374,25 +2373,30 @@ def _session_key(
     codec: str = "hevc",
     *,
     source_id: str = "",
-    headers: dict[str, str] | None = None,
     duration: float = 0.0,
     source_height: int = 0,
     fps: float | None = None,
 ) -> str:
     """一条流对应的转码会话标识: 来源变了、参数变了或清晰度档位变了就重新建会话.
 
-    来源身份用**稳定标识** (本机路径), 不能用每次 resolve 都新生成的随机 token:
-    随机 token 会让同一条流每次 resolve 都算出不同的 key, 于是缓存目录名跟着变
-    (分片永不命中)、同一文件反复起转 ffmpeg, 还会把 MAX_SESSIONS 槽位占满互杀.
+    key 只由**稳定且非敏感**的维度决定, 分三类:
+      - 稳定来源身份: 本机挂载路径 (同一路径 = 同一份媒体);
+      - 真正影响输出分片的转码参数: 编解码/编码器/preset/crf/目标高度/档位;
+      - 源媒体元数据: 时长/源高/帧率 -- 来自对该文件的实际探测, 同路径换了内容
+        会在这几项上体现出来, 所以"同路径不同文件"仍然分得开.
+
+    绝对不能掺入**签名 URL**或**请求头的值**: 签名与凭据天生会轮换 (每次点播现取、
+    约一小时过期), 掺进 key 就等于每次换凭据都换一个 key -- 会话不复用、缓存目录
+    也跟着换名, 分片永不命中, 还得反复起转 ffmpeg 把编码器槽位占满互杀.
+    随机 token 同样不能进 (每次 resolve 都变, 效果一样).
+
     跨来源的正确做法是"完整重绑": 复用会话时把命令闭包与 session.source 一起
-    指向当前来源 (见 StreamServer.session_for 的 holder 重绑), 而不是靠 key 隔开.
-    请求头/时长/宽高/帧率也一并进 key: 元数据变了就该重建会话, 不能复用旧分片.
+    指向当前来源 (见 StreamServer.session_for / open_session 的 holder 重绑),
+    而不是靠 key 隔开.
     """
     codec_tag = f"{codecs.video if codecs else ''}/{codecs.audio if codecs else ''}"
-    header_tag = "|".join(f"{k.casefold()}:{v}" for k, v in sorted((headers or {}).items()))
     return "|".join(
         [
-            url,
             codec_tag,
             encoder,
             settings.preset,
@@ -2403,7 +2407,6 @@ def _session_key(
             "dec-cuda",
             # 稳定来源身份与元数据: 任一不同就不是同一条流, 不能复用同一个会话.
             source_id,
-            header_tag,
             f"{duration:.3f}",
             str(source_height),
             f"{fps:.3f}" if fps is not None else "",
@@ -2826,29 +2829,6 @@ def _refresh_source_url(source: "SourceContext") -> None:
     source.refresher = None
 
 
-def _renew_source(source: "SourceContext") -> bool:
-    """强制续签直链 (首次起转失败时用): 换新 URL/请求头, 成功返回 True.
-
-    与 ``_refresh_source_url`` 的区别: 这里**不消费** ``force_refresh`` 标志
-    (置位由调用方负责), 也不在失败时回退本机路径 —— 回退策略交给调用方决定.
-    """
-    if source.refresher is None:
-        return False
-    fresh = None
-    try:
-        fresh = source.refresher()
-    except Exception:  # noqa: BLE001 - 续签异常不允许炸掉播放
-        logger.exception("direct url refresh failed")
-    if fresh is None:
-        logger.warning("直链续签失败: %s", source.local_path)
-        return False
-    url, headers, expires_in = fresh
-    source.url = url
-    source.headers = dict(headers)
-    source.url_expires_at = (time.monotonic() + expires_in) if expires_in else None
-    return True
-
-
 @dataclass
 class SourceContext:
     """一次 resolve 注册的"来源级"播放源.
@@ -3016,14 +2996,12 @@ class StreamServer:
         session = await self.open_session(
             cache_root=source.cache_root,
             key=_session_key(
-                source.url,
                 source.codecs,
                 source.settings,
                 source.tools.encoder,
                 height,
                 codec,
                 source_id=str(source.local_path),
-                headers=source.headers,
                 duration=source.duration,
                 source_height=source.codecs.height if source.codecs else 0,
                 fps=source.codecs.fps if source.codecs else None,
@@ -3035,15 +3013,10 @@ class StreamServer:
             wait_seconds=STARTUP_TIMEOUT_SECONDS,
             wait_first=wait_first,
             source=source,
+            holder=holder,
         )
-        # 复用旧会话时**完整重绑**来源: 命令闭包持有的 holder 与 session.source
-        # 都要指向当前来源. 新建的会话用本次的 holder; 复用的会话必须改写**它原来
-        # 的** holder (换一个新 holder 没用, 旧闭包抓的是旧对象).
-        if session.source_holder is None:
-            session.source_holder = holder
-        else:
-            session.source_holder["source"] = source
-        session.source = source
+        # 来源重绑已在 open_session 内部完成 (等首段之前就绑好, 否则首段失败要续签时
+        # 命令闭包抓的还是旧来源).
         source.sessions[(height, codec)] = session
         return session
 
@@ -3059,6 +3032,7 @@ class StreamServer:
         wait_seconds: float,
         wait_first: bool = True,
         source: SourceContext | None = None,
+        holder: dict | None = None,
     ) -> TranscodeSession:
         await self._ensure_started()
         if not self._purged:
@@ -3078,6 +3052,14 @@ class StreamServer:
         # 来源回链必须建立在**等第一段之前**: 首段等不到时, 才知道该向谁续签.
         if source is not None:
             session.source = source
+            # 完整重绑: 命令闭包通过 holder 在**执行时**取当前来源.
+            # 新会话的闭包抓的就是本次传入的 holder; 复用旧会话时它的闭包抓的是
+            # **旧** holder -- 必须改写那个旧 holder (换一个新 holder 没用, 旧闭包
+            # 抓的是旧对象), 否则命令会拿旧来源的 URL/请求头/续签回调.
+            if session.source_holder is None:
+                session.source_holder = holder
+            else:
+                session.source_holder["source"] = source
         elif session.source is None:
             session.source = self._match_source(cache_root, duration, seconds)
         if wait_first and not session.complete:
@@ -3090,8 +3072,11 @@ class StreamServer:
                 # 有 refresher 就先强制续签换新签名, 再重起一次; 续签后仍失败才回退.
                 owner = session.source
                 if owner is not None and owner.refresher is not None:
+                    # 只置位, **不要**在这里额外续签: 续签统一交给重起时的
+                    # make_command -> _refresh_source_url 完成 (它消费 force_refresh).
+                    # 多续签一次不只是浪费一次签名: 第二次若失败, _refresh_source_url
+                    # 会把输入回退本机路径, 把第一次已经拿到的新签名顶掉.
                     owner.force_refresh = True
-                    _renew_source(owner)
                     restarted = await self._restart(session, 0, force=True)
                     if restarted and await self._wait_segment(session, 0, wait_seconds):
                         session.touch()

@@ -242,53 +242,6 @@ async def test_probe_rejects_dot_segment_without_codec_probe(tmp_path, monkeypat
 # ---------------------------------------------------------------------------
 
 
-def test_session_key_separates_sources_and_metadata():
-    """会话标识必须含稳定来源身份与元数据, 且同一来源身份算出同一个 key."""
-    settings = PluginSettings(mounts=[])
-    codecs = MediaCodecs("h264", 1080, "aac", 3600.0, fps=25.0)
-    common = {
-        "url": "http://cdn/a.mkv",
-        "codecs": codecs,
-        "settings": settings,
-        "encoder": "libx264",
-        "target_height": 1080,
-        "codec": "hevc",
-    }
-    base = _session_key(
-        **common, source_id="/mnt/a.mkv", headers={}, duration=10.0, source_height=1080, fps=25.0
-    )
-    # 稳定来源身份 -> key 必须稳定 (同一条流要能复用会话与缓存目录).
-    same_source = _session_key(
-        **common, source_id="/mnt/a.mkv", headers={}, duration=10.0, source_height=1080, fps=25.0
-    )
-    assert base == same_source
-    other_source = _session_key(
-        **common, source_id="/mnt/b.mkv", headers={}, duration=10.0, source_height=1080, fps=25.0
-    )
-    other_headers = _session_key(
-        **common,
-        source_id="/mnt/a.mkv",
-        headers={"User-Agent": "x"},
-        duration=10.0,
-        source_height=1080,
-        fps=25.0,
-    )
-    other_duration = _session_key(
-        **common, source_id="/mnt/a.mkv", headers={}, duration=11.0, source_height=1080, fps=25.0
-    )
-    other_height = _session_key(
-        **common, source_id="/mnt/a.mkv", headers={}, duration=10.0, source_height=720, fps=25.0
-    )
-    other_fps = _session_key(
-        **common, source_id="/mnt/a.mkv", headers={}, duration=10.0, source_height=1080, fps=50.0
-    )
-    assert base != other_source
-    assert base != other_headers
-    assert base != other_duration
-    assert base != other_height
-    assert base != other_fps
-
-
 class _FakeProcess:
     """假 ffmpeg 进程: 只提供插件用到的接口 (terminate/kill 由插件对象方法驱动, 不发信号)."""
 
@@ -801,37 +754,122 @@ def test_grpc_duplicate_content_type_rejected():
 
 
 @pytest.mark.asyncio
-async def test_first_spawn_failure_triggers_renewal(tmp_path, monkeypatch):
-    """首次起转就失败 (模拟签名被拒 401 秒退): 必须置 force_refresh 并真的续签."""
 
-    class _AliveProc:
-        pid = 999999
+# ---------- 会话 key 只由稳定且非敏感的维度决定 ----------
 
-        def poll(self):
-            return None  # 进程活着但永远产不出分片
+def test_session_key_uses_only_stable_non_sensitive_identity():
+    """会话标识只由稳定且非敏感的维度决定: 签名 URL 与凭据头值一律不进 key.
 
-        def terminate(self) -> None:
-            return None
-
-        def kill(self) -> None:
-            return None
-
-        def wait(self, timeout=None):
-            return None
-
-    monkeypatch.setattr(
-        plugin_module.subprocess, "Popen", lambda command, *a, **k: _AliveProc()
+    回归: key 里一旦掺进签名 URL 或请求头的值, 凭据一换 key 就变 -- 会话不复用,
+    缓存目录名也跟着换 (分片永不命中), 同一文件反复起转 ffmpeg.
+    """
+    settings = PluginSettings(mounts=[])
+    codecs = MediaCodecs("h264", 1080, "aac", 3600.0, fps=25.0)
+    common = {
+        "codecs": codecs,
+        "settings": settings,
+        "encoder": "libx264",
+        "target_height": 1080,
+        "codec": "hevc",
+    }
+    base = _session_key(
+        **common, source_id="/mnt/a.mkv", duration=10.0, source_height=1080, fps=25.0
     )
+    # 稳定来源身份 -> key 必须稳定 (同一条流要能复用会话与缓存目录).
+    same_source = _session_key(
+        **common, source_id="/mnt/a.mkv", duration=10.0, source_height=1080, fps=25.0
+    )
+    assert base == same_source
+    other_source = _session_key(
+        **common, source_id="/mnt/b.mkv", duration=10.0, source_height=1080, fps=25.0
+    )
+    other_duration = _session_key(
+        **common, source_id="/mnt/a.mkv", duration=11.0, source_height=1080, fps=25.0
+    )
+    other_height = _session_key(
+        **common, source_id="/mnt/a.mkv", duration=10.0, source_height=720, fps=25.0
+    )
+    other_fps = _session_key(
+        **common, source_id="/mnt/a.mkv", duration=10.0, source_height=1080, fps=50.0
+    )
+    other_encoder = _session_key(
+        codecs,
+        settings,
+        "libx265",
+        1080,
+        "hevc",
+        source_id="/mnt/a.mkv",
+        duration=10.0,
+        source_height=1080,
+        fps=25.0,
+    )
+    assert base != other_source
+    assert base != other_duration
+    assert base != other_height
+    assert base != other_fps
+    assert base != other_encoder
+    # key 里不得出现任何凭据材料 (签名串/域名/协议).
+    assert "sign=" not in base
+    assert "cdn" not in base
+    assert "http" not in base
+
+
+# ---------- 首次起转失败 -> 只续签一次, 且新签名真的进了重试命令 ----------
+
+
+class _FakeFfmpeg:
+    """按顺序模拟真实起转: 第 1 次秒退 (签名被 CDN 拒), 其后能正常存活."""
+
+    def __init__(self, dead: bool) -> None:
+        self.pid = 999999
+        # 秒退的进程 poll() 直接返回非 None; 存活的返回 None, terminate 后才结束.
+        self.returncode = 1 if dead else None
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.returncode = 0
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+@pytest.mark.asyncio
+async def test_first_spawn_failure_renews_once_and_uses_new_signature(tmp_path, monkeypatch):
+    """首次起转失败 (签名被 CDN 401/403 拒绝): 只续签一次, 且新签名真的进了重试命令.
+
+    走**生产入口** ``session_for``: 旧用例直接调 open_session 且不传 source, 靠
+    _match_source 兜底, 压根没覆盖 session_for 的显式来源绑定路径.
+
+    回归 (阻断项 D): 旧实现在失败路径里额外续签一次 -- 第一次拿到的新签名被第二次
+    续签的失败顶掉, 回退成本机路径, 真实请求里永远看不到新签名.
+    """
+    commands = []
+    spawn_count = []
+
+    def fake_popen(command, *a, **k):
+        commands.append(list(command))
+        # 第一次起转秒退 (模拟签名被拒), 之后重起的进程能存活.
+        spawn_count.append(1)
+        return _FakeFfmpeg(dead=len(spawn_count) == 1)
+
+    monkeypatch.setattr(plugin_module.subprocess, "Popen", fake_popen)
+    # 等首段的超时缩短, 免得用例挂在 30 秒上.
+    monkeypatch.setattr(plugin_module, "STARTUP_TIMEOUT_SECONDS", 0.5)
     refresh_calls = []
 
     def refresher():
         refresh_calls.append(1)
-        return ("https://cdn.example.com/movie.mkv?sign=NEW", {}, None)
+        return ("http://cdn.example.com/movie.mkv?sign=NEW", {}, None)
 
     server = StreamServer()
     source = await server.register_source(
         cache_root=tmp_path / "cache",
-        url="https://cdn.example.com/movie.mkv?sign=OLD",
+        url="http://cdn.example.com/movie.mkv?sign=OLD",
         headers={},
         local_path=tmp_path / "movie.mkv",
         codecs=HEVC_AAC,
@@ -844,16 +882,152 @@ async def test_first_spawn_failure_triggers_renewal(tmp_path, monkeypatch):
         refresher=refresher,
     )
     with pytest.raises(SourceError):
-        await server.open_session(
-            cache_root=source.cache_root,
-            key="probe-key",
-            make_command=lambda index: ["ffmpeg", "-i", "x"],
-            duration=120.0,
-            seconds=1.0,
-            idle_seconds=60.0,
-            wait_seconds=0.2,
-            wait_first=True,
+        await server.session_for(source, 1080, wait_first=True)
+    assert len(refresh_calls) == 1, f"续签只能发生一次, 实际 {len(refresh_calls)} 次"
+    assert len(commands) >= 2, f"首次失败后必须重起一次, 实际起了 {len(commands)} 次"
+    assert "http://cdn.example.com/movie.mkv?sign=OLD" in commands[0]
+    # 新签名必须真的进了重试用的 ffmpeg 命令, 且没被回退成本机路径.
+    assert "http://cdn.example.com/movie.mkv?sign=NEW" in commands[-1]
+    assert str(tmp_path / "movie.mkv") not in commands[-1]
+    await server.aclose()
+
+
+@pytest.mark.asyncio
+async def test_first_spawn_failure_renews_once_when_second_renewal_would_fail(tmp_path, monkeypatch):
+    """对抗回归: 第二次续签若被调用就失败, 新签名仍必须被用上, 且只续签一次."""
+    commands = []
+    spawn_count = []
+
+    def fake_popen(command, *a, **k):
+        commands.append(list(command))
+        spawn_count.append(1)
+        return _FakeFfmpeg(dead=len(spawn_count) == 1)
+
+    monkeypatch.setattr(plugin_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(plugin_module, "STARTUP_TIMEOUT_SECONDS", 0.5)
+    refresh_calls = []
+
+    def refresher():
+        refresh_calls.append(1)
+        if len(refresh_calls) == 1:
+            return ("http://cdn.example.com/movie.mkv?sign=NEW", {}, None)
+        return None  # 多出来的那次续签失败: 旧实现会因此回退本机路径
+
+    server = StreamServer()
+    source = await server.register_source(
+        cache_root=tmp_path / "cache",
+        url="http://cdn.example.com/movie.mkv?sign=OLD",
+        headers={},
+        local_path=tmp_path / "movie.mkv",
+        codecs=HEVC_AAC,
+        duration=120.0,
+        seconds=1.0,
+        settings=PluginSettings(mounts=[]),
+        tools=Tools(ffmpeg=Path("/usr/bin/ffmpeg"), encoder="libx264"),
+        subtitles=(),
+        subtitle_sources={},
+        refresher=refresher,
+    )
+    with pytest.raises(SourceError):
+        await server.session_for(source, 1080, wait_first=True)
+    assert len(refresh_calls) == 1, f"续签只能发生一次, 实际 {len(refresh_calls)} 次"
+    assert "http://cdn.example.com/movie.mkv?sign=NEW" in commands[-1]
+    assert str(tmp_path / "movie.mkv") not in commands[-1]
+    await server.aclose()
+
+
+# ---------- 新用例: 凭据轮换后仍复用同一会话与同一缓存目录 ----------
+
+
+@pytest.mark.asyncio
+async def test_signed_url_rotation_reuses_session_and_cache_dir(tmp_path, monkeypatch):
+    """签名 URL 轮换 (同文件, 凭据换新) 必须仍复用同一会话与同一缓存目录.
+
+    回归 (阻断项 E): key 里若掺进签名 URL, 凭据一换 key 就变 -> 会话不复用,
+    缓存目录也跟着换名, 分片永不命中.
+    """
+    server = StreamServer()
+    started = []
+    monkeypatch.setattr(
+        plugin_module.subprocess,
+        "Popen",
+        lambda command, *a, **k: (started.append(list(command)), _FakeProcess())[1],
+    )
+    old_refresh_calls = []
+
+    def old_refresher():
+        old_refresh_calls.append(1)
+        return ("http://cdn/a.mkv?sign=OLD2", {}, None)
+
+    async def _mk(url: str, headers: dict, refresher=None):
+        return await server.register_source(
+            cache_root=tmp_path / "cache",
+            url=url,
+            headers=headers,
+            local_path=tmp_path / "a.mkv",
+            codecs=HEVC_AAC,
+            duration=3600.0,
+            seconds=4.0,
+            settings=PluginSettings(mounts=[]),
+            tools=Tools(ffmpeg=Path("/usr/bin/ffmpeg"), encoder="libx264"),
+            subtitles=(),
+            subtitle_sources={},
+            refresher=refresher,
         )
-    assert refresh_calls, "首次起转失败必须触发续签 (refresher 至少调用一次)"
-    assert source.force_refresh is True, "首次起转失败必须置位 force_refresh"
+
+    first = await _mk("http://cdn/a.mkv?sign=OLD", {"X-A": "1"}, old_refresher)
+    session = await server.session_for(first, 1080, wait_first=False)
+    # 凭据轮换: 同一文件, 签名 URL 变了.
+    second = await _mk("http://cdn/a.mkv?sign=NEW", {"X-A": "1"})
+    reused = await server.session_for(second, 1080, wait_first=False)
+    assert reused is session, "签名 URL 轮换后必须复用同一个会话"
+    assert len(started) == 1, f"起转次数不得增加, 实际 {len(started)} 次"
+    assert len({item.directory for item in (session, reused)}) == 1
+    dirs = [item for item in (tmp_path / "cache").iterdir() if item.is_dir()]
+    assert len(dirs) == 1, f"缓存目录数不得增加, 实际 {len(dirs)} 个"
+    # 完整重绑: 命令运行时取当前来源的 URL/请求头/续签回调.
+    command = reused.make_command(0)
+    assert "http://cdn/a.mkv?sign=NEW" in command
+    assert old_refresh_calls == [], "旧来源的 refresher 不得被调用"
+    await server.aclose()
+
+
+@pytest.mark.asyncio
+async def test_header_value_change_reuses_session_and_cache_dir(tmp_path, monkeypatch):
+    """请求头值改变 (同一文件, 同一 URL) 必须仍复用同一会话与同一缓存目录."""
+    server = StreamServer()
+    started = []
+    monkeypatch.setattr(
+        plugin_module.subprocess,
+        "Popen",
+        lambda command, *a, **k: (started.append(list(command)), _FakeProcess())[1],
+    )
+
+    async def _mk(url: str, headers: dict):
+        return await server.register_source(
+            cache_root=tmp_path / "cache",
+            url=url,
+            headers=headers,
+            local_path=tmp_path / "a.mkv",
+            codecs=HEVC_AAC,
+            duration=3600.0,
+            seconds=4.0,
+            settings=PluginSettings(mounts=[]),
+            tools=Tools(ffmpeg=Path("/usr/bin/ffmpeg"), encoder="libx264"),
+            subtitles=(),
+            subtitle_sources={},
+        )
+
+    first = await _mk("http://cdn/a.mkv?sign=SAME", {"X-A": "1"})
+    session = await server.session_for(first, 1080, wait_first=False)
+    # 只有请求头的值变了.
+    second = await _mk("http://cdn/a.mkv?sign=SAME", {"X-A": "2"})
+    reused = await server.session_for(second, 1080, wait_first=False)
+    assert reused is session, "请求头值改变后必须复用同一个会话"
+    assert len(started) == 1, f"起转次数不得增加, 实际 {len(started)} 次"
+    dirs = [item for item in (tmp_path / "cache").iterdir() if item.is_dir()]
+    assert len(dirs) == 1, f"缓存目录数不得增加, 实际 {len(dirs)} 个"
+    # 命令运行时取当前来源的请求头.
+    command = reused.make_command(0)
+    assert any("X-A: 2" in part for part in command), f"命令必须用当前请求头: {command}"
     await server.aclose()
