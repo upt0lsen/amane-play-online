@@ -753,8 +753,6 @@ def test_grpc_duplicate_content_type_rejected():
     assert _grpc_call_with_types([]) is None
 
 
-@pytest.mark.asyncio
-
 # ---------- 会话 key 只由稳定且非敏感的维度决定 ----------
 
 def test_session_key_uses_only_stable_non_sensitive_identity():
